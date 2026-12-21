@@ -2,11 +2,11 @@ package agent
 
 import (
 	"context"
-	"iter"
 	"net/http"
 	"testing"
 
 	"charm.land/fantasy/v2"
+	"charm.land/fantasy/v2/fantasytest"
 	"github.com/charmbracelet/crush/internal/agent/tools"
 	"github.com/charmbracelet/crush/internal/message"
 	"github.com/stretchr/testify/require"
@@ -56,32 +56,22 @@ func toolLoop() fantasy.Message {
 	)
 }
 
-// staleReasoningModel rejects a prompt with reasoning before its latest user
-// message, the way the provider rejects blocks bound to another conversation.
-type staleReasoningModel struct {
-	prompts []fantasy.Request
-	// inStream reports the rejection as a stream event rather than as the
-	// error Stream returns.
-	inStream bool
-}
-
-func (m *staleReasoningModel) Stream(_ context.Context, req *fantasy.Request) iter.Seq2[fantasy.Event, error] {
-	m.prompts = append(m.prompts, *req)
-	if hasPriorReasoning(req.Messages) {
-		if !m.inStream {
-			return func(yield func(fantasy.Event, error) bool) {
-				yield(fantasy.Event{}, signatureError())
+// newStaleReasoningModel rejects a prompt with reasoning before its latest
+// user message, the way the provider rejects blocks bound to another
+// conversation.
+func newStaleReasoningModel(inStream bool) *fantasytest.Fake {
+	return &fantasytest.Fake{Reply: func(_ context.Context, _ int, req *fantasy.Request) fantasytest.Turn {
+		if hasPriorReasoning(req.Messages) {
+			if !inStream {
+				return fantasytest.Turn{Err: signatureError()}
+			}
+			return fantasytest.Turn{
+				Events: []fantasy.Event{{Kind: fantasy.EventKeepalive}},
+				Err:    signatureError(),
 			}
 		}
-		return func(yield func(fantasy.Event, error) bool) {
-			yield(fantasy.Event{Kind: fantasy.EventKeepalive}, nil)
-			yield(fantasy.Event{}, signatureError())
-		}
-	}
-	events := textEvents("done")
-	return func(yield func(fantasy.Event, error) bool) {
-		yieldEvents(events, yield)
-	}
+		return textTurn("done")
+	}}
 }
 
 func hasPriorReasoning(prompt []fantasy.Message) bool {
@@ -123,15 +113,15 @@ func TestThinkingReplayModel_RetriesWithoutPriorReasoning(t *testing.T) {
 	for name, inStream := range map[string]bool{"returned error": false, "stream error": true} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			inner := &staleReasoningModel{inStream: inStream}
+			inner := newStaleReasoningModel(inStream)
 			original := replayMessages()
 
 			last := lastEvent(t, newThinkingReplayModel(inner), &fantasy.Request{Messages: original})
 			require.Equal(t, fantasy.EventFinish, last.Kind)
-			require.Len(t, inner.prompts, 2)
+			require.Len(t, inner.Requests(), 2)
 			require.Equal(t, replayMessages(), original, "the caller's prompt is not modified")
 
-			retried := inner.prompts[1].Messages
+			retried := inner.Requests()[1].Messages
 			require.Len(t, retried, 4, "a turn left with nothing but reasoning is dropped")
 			require.Equal(t, assistantParts(fantasy.TextPart("answer")), retried[1])
 			require.Equal(t, original[4], retried[3], "the tool loop in progress keeps its reasoning")
@@ -186,7 +176,7 @@ func TestThinkingReplayModel_RemembersSession(t *testing.T) {
 			t.Parallel()
 			t.Cleanup(func() { thinkingReplaySessions.Del(tc.sessionID) })
 			ctx := context.WithValue(t.Context(), tools.SessionIDContextKey, tc.sessionID)
-			inner := &staleReasoningModel{}
+			inner := newStaleReasoningModel(false)
 			model := newThinkingReplayModel(inner)
 
 			// Three requests in a row: each fails once, then retries without
@@ -196,12 +186,12 @@ func TestThinkingReplayModel_RemembersSession(t *testing.T) {
 			}
 
 			if !tc.sticky {
-				require.Len(t, inner.prompts, 6, "every request fails once before the retry")
+				require.Len(t, inner.Requests(), 6, "every request fails once before the retry")
 				return
 			}
-			require.Len(t, inner.prompts, 4, "only the first request fails")
-			require.False(t, hasPriorReasoning(inner.prompts[2].Messages))
-			require.False(t, hasPriorReasoning(inner.prompts[3].Messages))
+			require.Len(t, inner.Requests(), 4, "only the first request fails")
+			require.False(t, hasPriorReasoning(inner.Requests()[2].Messages))
+			require.False(t, hasPriorReasoning(inner.Requests()[3].Messages))
 		})
 	}
 }
@@ -227,31 +217,23 @@ func TestThinkingReplayModel_LeavesOtherFailuresAlone(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			calls := 0
-			inner := &fakeLanguageModel{}
-			inner.stream = func(yield func(fantasy.Event, error) bool) {
-				calls++
-				yield(fantasy.Event{}, tc.err)
-			}
+			inner := &fantasytest.Fake{Turns: []fantasytest.Turn{{Err: tc.err}}}
 			last := lastEvent(t, newThinkingReplayModel(inner), &fantasy.Request{Messages: tc.prompt})
 			require.Equal(t, fantasy.EventKind(0), last.Kind, "the failure is returned as an error")
-			require.Equal(t, 1, calls)
+			require.Len(t, inner.Requests(), 1)
 		})
 	}
 }
 
 func TestThinkingReplayModel_DoesNotRetryOnceStreaming(t *testing.T) {
 	t.Parallel()
-	calls := 0
-	inner := &fakeLanguageModel{}
-	inner.stream = func(yield func(fantasy.Event, error) bool) {
-		calls++
-		_ = yield(fantasy.Event{Kind: fantasy.EventTextDelta, Delta: "t"}, nil) &&
-			yield(fantasy.Event{}, signatureError())
-	}
+	inner := &fantasytest.Fake{Turns: []fantasytest.Turn{{
+		Events: []fantasy.Event{{Kind: fantasy.EventTextDelta, Delta: "t"}},
+		Err:    signatureError(),
+	}}}
 	last := lastEvent(t, newThinkingReplayModel(inner), &fantasy.Request{Messages: replayMessages()})
 	require.Equal(t, fantasy.EventKind(0), last.Kind, "the failure is returned as an error")
-	require.Equal(t, 1, calls)
+	require.Len(t, inner.Requests(), 1)
 }
 
 func TestThinkingReplayModel_NilModel(t *testing.T) {

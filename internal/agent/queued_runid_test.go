@@ -2,49 +2,18 @@ package agent
 
 import (
 	"context"
-	"iter"
-	"sync/atomic"
 	"testing"
 	"time"
 
 	"charm.land/catwalk/v3/pkg/catwalk"
 	"charm.land/fantasy/v2"
+	"charm.land/fantasy/v2/fantasytest"
 	"github.com/charmbracelet/crush/internal/agent/notify"
 	"github.com/charmbracelet/crush/internal/agent/tools/mcp"
 	"github.com/charmbracelet/crush/internal/message"
 	"github.com/charmbracelet/crush/internal/pubsub"
 	"github.com/stretchr/testify/require"
 )
-
-// gatedStreamModel streams a single text part followed by a clean finish,
-// but blocks the very first Stream call until its gate is released. That
-// lets a test hold a run "active" (past PrepareStep, inside Stream) just
-// long enough to enqueue a follow-up prompt behind the busy session.
-// Subsequent Stream calls (e.g. the recursive run draining the queue)
-// proceed immediately.
-type gatedStreamModel struct {
-	text    string
-	gate    chan struct{}
-	entered chan struct{}
-	calls   atomic.Int64
-}
-
-func (m *gatedStreamModel) Provider() string { return "fake" }
-func (m *gatedStreamModel) Model() string    { return "fake-model" }
-
-func (m *gatedStreamModel) Stream(ctx context.Context, req *fantasy.Request) iter.Seq2[fantasy.Event, error] {
-	if m.calls.Add(1) == 1 {
-		close(m.entered)
-		select {
-		case <-m.gate:
-		case <-ctx.Done():
-		}
-	}
-	events := textEvents(m.text)
-	return func(yield func(fantasy.Event, error) bool) {
-		yieldEvents(events, yield)
-	}
-}
 
 // TestRun_QueuedRunIDPromptRunsRecursivelyAndPublishesRunComplete is the
 // end-to-end proof of fix 2: a prompt carrying a RunID that is queued
@@ -59,12 +28,20 @@ func TestRun_QueuedRunIDPromptRunsRecursivelyAndPublishesRunComplete(t *testing.
 	broker := pubsub.NewBroker[notify.RunComplete]()
 	t.Cleanup(broker.Shutdown)
 
-	large := &gatedStreamModel{
-		text:    "done",
-		gate:    make(chan struct{}),
-		entered: make(chan struct{}),
+	gate := make(chan struct{})
+	entered := make(chan struct{})
+	large := &fantasytest.Fake{}
+	large.Reply = func(ctx context.Context, n int, _ *fantasy.Request) fantasytest.Turn {
+		if n == 0 {
+			close(entered)
+			select {
+			case <-gate:
+			case <-ctx.Done():
+			}
+		}
+		return textTurn("done")
 	}
-	small := &finishStreamModel{text: "title"}
+	small := textModel("title")
 
 	sa := NewSessionAgent(SessionAgentOptions{
 		MCP: mcp.NewManager(nil),
@@ -98,7 +75,7 @@ func TestRun_QueuedRunIDPromptRunsRecursivelyAndPublishesRunComplete(t *testing.
 
 	// Wait until the main turn is active (inside Stream).
 	select {
-	case <-large.entered:
+	case <-entered:
 	case <-time.After(5 * time.Second):
 		t.Fatal("main run never entered Stream")
 	}
@@ -115,7 +92,7 @@ func TestRun_QueuedRunIDPromptRunsRecursivelyAndPublishesRunComplete(t *testing.
 	require.Equal(t, 1, sa.QueuedPrompts(sess.ID), "the follow-up must be queued, not folded")
 
 	// Release the main turn so it completes and hands off to the queue.
-	close(large.gate)
+	close(gate)
 	require.NoError(t, <-mainDone)
 
 	// Both turns must publish their own terminal RunComplete.

@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	fantasyagent "charm.land/fantasy/v2/agent"
+	"charm.land/fantasy/v2/fantasytest"
 	"github.com/charmbracelet/crush/internal/config"
 	"github.com/stretchr/testify/require"
 )
@@ -15,8 +16,8 @@ func TestRun_MaxStepsEndsRunningTurn(t *testing.T) {
 	const maxSteps = 3
 
 	env := testEnv(t)
-	model := &longReplayProbeModel{toolSteps: 20}
-	small := &finishStreamModel{text: "title"}
+	model := &fantasytest.Fake{Reply: longReplayReply(20)}
+	small := textModel("title")
 	echo := fantasyagent.NewTool("echo", "Echo a message.", func(_ context.Context, in struct {
 		Message string `json:"message"`
 	},
@@ -34,7 +35,7 @@ func TestRun_MaxStepsEndsRunningTurn(t *testing.T) {
 		MaxSteps:  maxSteps,
 	})
 	require.NoError(t, err)
-	require.Len(t, model.recordedCalls(), maxSteps)
+	require.Len(t, model.Requests(), maxSteps)
 	require.Len(t, result.Steps, maxSteps)
 
 	resp, respErr := subAgentResponse(result)
@@ -48,11 +49,11 @@ func TestRun_MaxStepsHoldsAcrossCompactions(t *testing.T) {
 	const maxSteps = 3
 
 	env := testEnv(t)
-	large := &repeatedCompactionModel{finishStreamModel: finishStreamModel{text: "done"}, limit: 20}
+	large := newRepeatedCompactionModel(20, 0)
 	probe := fantasyagent.NewTool("probe", "Return a test result.", func(_ context.Context, _ struct{}) (string, error) {
 		return "test result", nil
 	})
-	agent := testSessionAgent(env, large, &finishStreamModel{text: "title"}, "system", probe)
+	agent := testSessionAgent(env, large, textModel("title"), "system", probe)
 
 	sess, err := env.sessions.Create(t.Context(), "session")
 	require.NoError(t, err)

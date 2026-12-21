@@ -3,12 +3,12 @@ package agent
 import (
 	"context"
 	"errors"
-	"iter"
 	"net/http"
 	"testing"
 
 	"charm.land/fantasy/v2"
 	fantasyagent "charm.land/fantasy/v2/agent"
+	"charm.land/fantasy/v2/fantasytest"
 	"github.com/charmbracelet/crush/internal/config"
 	"github.com/charmbracelet/crush/internal/hooks"
 	"github.com/charmbracelet/crush/internal/message"
@@ -19,7 +19,7 @@ import (
 // large, then finishes. Summary requests offer no tools; they finish, unless
 // summaryErr is set, and are counted in summaries.
 type overflowModel struct {
-	finishStreamModel
+	*fantasytest.Fake
 	err        error
 	summaryErr error
 	limit      int
@@ -27,23 +27,25 @@ type overflowModel struct {
 	summaries  int
 }
 
-func (m *overflowModel) Stream(ctx context.Context, req *fantasy.Request) iter.Seq2[fantasy.Event, error] {
+func newOverflowModel(err error, limit int) *overflowModel {
+	m := &overflowModel{err: err, limit: limit}
+	m.Fake = &fantasytest.Fake{Reply: m.reply}
+	return m
+}
+
+func (m *overflowModel) reply(_ context.Context, _ int, req *fantasy.Request) fantasytest.Turn {
 	if len(req.Tools) == 0 {
 		m.summaries++
 		if m.summaryErr != nil {
-			return func(yield func(fantasy.Event, error) bool) {
-				yield(fantasy.Event{}, m.summaryErr)
-			}
+			return fantasytest.Turn{Err: m.summaryErr}
 		}
-		return m.finishStreamModel.Stream(ctx, req)
+		return textTurn("done")
 	}
 	if m.rejected == m.limit {
-		return m.finishStreamModel.Stream(ctx, req)
+		return textTurn("done")
 	}
 	m.rejected++
-	return func(yield func(fantasy.Event, error) bool) {
-		yield(fantasy.Event{}, m.err)
-	}
+	return fantasytest.Turn{Err: m.err}
 }
 
 func TestIsContextOverflow(t *testing.T) {
@@ -74,15 +76,11 @@ func TestContextOverflowCompactsAndRetriesOnce(t *testing.T) {
 			t.Parallel()
 
 			env := testEnv(t)
-			large := &overflowModel{
-				finishStreamModel: finishStreamModel{text: "done"},
-				err:               &fantasy.Error{Status: http.StatusBadRequest, Message: "too long", Kind: fantasy.ErrContextOverflow},
-				limit:             tt.limit,
-			}
+			large := newOverflowModel(&fantasy.Error{Status: http.StatusBadRequest, Message: "too long", Kind: fantasy.ErrContextOverflow}, tt.limit)
 			probe := fantasyagent.NewTool("probe", "Return a test result.", func(_ context.Context, _ struct{}) (string, error) {
 				return "test result", nil
 			})
-			agent := testSessionAgent(env, large, &finishStreamModel{text: "title"}, "system", probe)
+			agent := testSessionAgent(env, large, textModel("title"), "system", probe)
 
 			sess, err := env.sessions.Create(t.Context(), "session")
 			require.NoError(t, err)
@@ -150,15 +148,11 @@ func TestContextOverflowReportsProviderErrorWhenNotRetried(t *testing.T) {
 			t.Parallel()
 
 			env := testEnv(t)
-			large := &overflowModel{
-				finishStreamModel: finishStreamModel{text: "done"},
-				err:               overflowErr,
-				limit:             5,
-			}
+			large := newOverflowModel(overflowErr, 5)
 			probe := fantasyagent.NewTool("probe", "Return a test result.", func(_ context.Context, _ struct{}) (string, error) {
 				return "test result", nil
 			})
-			sa := testSessionAgent(env, large, &finishStreamModel{text: "title"}, "system", probe).(*sessionAgent)
+			sa := testSessionAgent(env, large, textModel("title"), "system", probe).(*sessionAgent)
 			tt.setup(sa, large)
 
 			sess, err := env.sessions.Create(t.Context(), "session")

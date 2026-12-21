@@ -32,7 +32,7 @@ type recordingModel struct {
 	fail      error
 }
 
-func (m *recordingModel) Stream(_ context.Context, req *fantasy.Request) iter.Seq2[fantasy.Event, error] {
+func (m *recordingModel) Stream(ctx context.Context, req *fantasy.Request) iter.Seq2[fantasy.Event, error] {
 	if m.fail != nil {
 		return func(yield func(fantasy.Event, error) bool) {
 			yield(fantasy.Event{}, m.fail)
@@ -47,10 +47,7 @@ func (m *recordingModel) Stream(_ context.Context, req *fantasy.Request) iter.Se
 	m.calls = append(m.calls, buf.String())
 	m.sent = append(m.sent, req)
 	m.maxOutput = append(m.maxOutput, req.MaxTokens)
-	events := textEvents(m.text)
-	return func(yield func(fantasy.Event, error) bool) {
-		yieldEvents(events, yield)
-	}
+	return textTurn(m.text).Seq(ctx, "", "", 0)
 }
 
 // derefMaxTokens reports 0 when the caller left max_tokens to the provider.

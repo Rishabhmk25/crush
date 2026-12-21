@@ -17,7 +17,7 @@ import (
 func newStreamTestAgent(t *testing.T) (*sessionAgent, fakeEnv) {
 	t.Helper()
 	env := testEnv(t)
-	model := &finishStreamModel{text: "done"}
+	model := textModel("done")
 	sa := testSessionAgent(env, model, model, "system").(*sessionAgent)
 	return sa, env
 }

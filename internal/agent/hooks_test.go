@@ -3,7 +3,6 @@ package agent
 import (
 	"context"
 	"errors"
-	"iter"
 	"os"
 	"path/filepath"
 	"strings"
@@ -15,17 +14,12 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// errorStreamModel fails the stream with the given error so Run takes
-// the provider-error path.
-type errorStreamModel struct {
-	finishStreamModel
-	err error
-}
-
-func (m *errorStreamModel) Stream(context.Context, *fantasy.Request) iter.Seq2[fantasy.Event, error] {
-	return func(yield func(fantasy.Event, error) bool) {
-		yield(fantasy.Event{}, m.err)
-	}
+// errorModel streams err raw so Run takes the provider-error path without
+// the Fake wrapping it as a retryable network error.
+func errorModel(err error) *fakeModel {
+	return &fakeModel{stream: func(yield func(fantasy.Event, error) bool) {
+		yield(fantasy.Event{}, err)
+	}}
 }
 
 // recordingHooks installs hooks for the given events on the agent that
@@ -82,8 +76,9 @@ func TestTurnHooks_SubAgentFiresNone(t *testing.T) {
 func TestTurnHooks_ProviderErrorFiresStopFailureOnly(t *testing.T) {
 	t.Parallel()
 	env := testEnv(t)
-	model := &errorStreamModel{err: errors.New("the provider fell over")}
-	sa := testSessionAgent(env, model, model, "system").(*sessionAgent)
+	boom := errors.New("the provider fell over")
+	model := errorModel(boom)
+	sa := testSessionAgent(env, model, errorModel(boom), "system").(*sessionAgent)
 	read := recordingHooks(t, sa, turnEvents...)
 
 	sess, err := env.sessions.Create(t.Context(), "session")
@@ -101,8 +96,8 @@ func TestTurnHooks_ProviderErrorFiresStopFailureOnly(t *testing.T) {
 func TestTurnHooks_CancelFiresInterruptOnly(t *testing.T) {
 	t.Parallel()
 	env := testEnv(t)
-	model := &errorStreamModel{err: context.Canceled}
-	sa := testSessionAgent(env, model, model, "system").(*sessionAgent)
+	model := errorModel(context.Canceled)
+	sa := testSessionAgent(env, model, errorModel(context.Canceled), "system").(*sessionAgent)
 	read := recordingHooks(t, sa, turnEvents...)
 
 	sess, err := env.sessions.Create(t.Context(), "session")

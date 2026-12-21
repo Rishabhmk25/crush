@@ -2,39 +2,35 @@ package agent
 
 import (
 	"context"
-	"iter"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"charm.land/fantasy/v2"
+	"charm.land/fantasy/v2/fantasytest"
 	"github.com/charmbracelet/crush/internal/message"
 	"github.com/stretchr/testify/require"
 )
 
-// refusingModel refuses its first `refusals` streams, then answers.
-type refusingModel struct {
-	refusals int
-	calls    int
-}
-
-func (m *refusingModel) Stream(context.Context, *fantasy.Request) iter.Seq2[fantasy.Event, error] {
-	m.calls++
-	reason := fantasy.FinishStop
-	if m.calls <= m.refusals {
-		reason = fantasy.FinishContentFilter
-	}
-	events := finishEvents("answer", reason)
-	return func(yield func(fantasy.Event, error) bool) {
-		yieldEvents(events, yield)
-	}
+// newRefusingModel refuses its first refusals streams with a content filter
+// finish, then answers.
+func newRefusingModel(refusals int) *fantasytest.Fake {
+	return &fantasytest.Fake{Reply: func(_ context.Context, n int, _ *fantasy.Request) fantasytest.Turn {
+		if n < refusals {
+			return fantasytest.Turn{
+				Parts:  []fantasy.Part{fantasy.TextPart("answer")},
+				Finish: fantasy.FinishContentFilter,
+			}
+		}
+		return textTurn("answer")
+	}}
 }
 
 // A refusal is retryable only while the turn has retries left.
 func TestRefusalRetryModel_SpendsTheTurnsBudget(t *testing.T) {
 	t.Parallel()
 	ctx := withRefusalRetries(t.Context(), 1)
-	model := newRefusalRetryModel(&refusingModel{refusals: 3})
+	model := newRefusalRetryModel(newRefusingModel(3))
 	retryable := func(ctx context.Context) bool {
 		_, err := fantasy.Collect(model.Stream(ctx, &fantasy.Request{}))
 		require.Error(t, err)
@@ -49,7 +45,7 @@ func TestRefusalRetryModel_SpendsTheTurnsBudget(t *testing.T) {
 }
 
 func TestRefusalRetryModel_PassesOtherFinishesThrough(t *testing.T) {
-	resp, err := fantasy.Collect(newRefusalRetryModel(&refusingModel{}).Stream(t.Context(), &fantasy.Request{}))
+	resp, err := fantasy.Collect(newRefusalRetryModel(newRefusingModel(0)).Stream(t.Context(), &fantasy.Request{}))
 	require.NoError(t, err)
 	require.Equal(t, fantasy.FinishStop, resp.Finish)
 	require.Equal(t, "answer", resp.Message.Text())
@@ -66,13 +62,13 @@ func refusalStep(ctx context.Context, model fantasy.Model, onRetry func(*fantasy
 func TestRefusalRetryModel_RetriesRefusal(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
-		model := &refusingModel{refusals: 1}
+		model := newRefusingModel(1)
 		retries := 0
 		ctx := withRefusalRetries(t.Context(), refusalRetriesPerTurn)
 		result, err := refusalStep(ctx, model, func(*fantasy.Error, time.Duration) { retries++ })
 		require.NoError(t, err)
 		require.Equal(t, 1, retries)
-		require.Equal(t, 2, model.calls)
+		require.Len(t, model.Requests(), 2)
 		require.Equal(t, "answer", result.Message.Text())
 	})
 }
@@ -81,11 +77,11 @@ func TestRefusalRetryModel_RetriesRefusal(t *testing.T) {
 func TestRefusalRetryModel_StopsAfterOneRetry(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
-		model := &refusingModel{refusals: 5}
+		model := newRefusingModel(5)
 		ctx := withRefusalRetries(t.Context(), refusalRetriesPerTurn)
 		_, err := refusalStep(ctx, model, nil)
 		require.ErrorIs(t, err, errRefused)
-		require.Equal(t, 2, model.calls)
+		require.Len(t, model.Requests(), 2)
 	})
 }
 

@@ -4,13 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"iter"
 	"sync"
 	"testing"
 
 	"charm.land/fantasy/v2"
 	fantasyagent "charm.land/fantasy/v2/agent"
-
+	"charm.land/fantasy/v2/fantasytest"
 	"github.com/charmbracelet/crush/internal/agent/tools"
 	"github.com/charmbracelet/crush/internal/config"
 	"github.com/charmbracelet/crush/internal/message"
@@ -308,8 +307,8 @@ func TestRunPublishesCallModelToToolContext(t *testing.T) {
 
 	// The agent's static models carry no selection, so only the call's
 	// model can satisfy the assertion below.
-	large := &probeToolModel{text: "done"}
-	agent := testSessionAgent(env, large, &finishStreamModel{text: "title"}, "system", probe)
+	large := &fantasytest.Fake{Turns: []fantasytest.Turn{toolCallTurn("probe", "{}"), textTurn("done")}}
+	agent := testSessionAgent(env, large, textModel("title"), "system", probe)
 
 	sess, err := env.sessions.Create(t.Context(), "session")
 	require.NoError(t, err)
@@ -326,24 +325,6 @@ func TestRunPublishesCallModelToToolContext(t *testing.T) {
 	mu.Lock()
 	defer mu.Unlock()
 	require.Equal(t, config.SelectedModel{Provider: "other", Model: "other-model"}, seen)
-}
-
-// probeToolModel calls the probe tool once, then finishes.
-type probeToolModel struct {
-	finishStreamModel
-	called bool
-}
-
-func (m *probeToolModel) Stream(ctx context.Context, req *fantasy.Request) iter.Seq2[fantasy.Event, error] {
-	if m.called {
-		return func(yield func(fantasy.Event, error) bool) {
-			yieldEvents(textEvents(m.text), yield)
-		}
-	}
-	m.called = true
-	return func(yield func(fantasy.Event, error) bool) {
-		yieldEvents(toolCallEvents("call-1", "probe", "{}"), yield)
-	}
 }
 
 // bashToolOf returns an agent's bash tool, whose description carries the

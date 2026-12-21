@@ -2,30 +2,34 @@ package agent
 
 import (
 	"context"
-	"iter"
-	"sync/atomic"
 	"testing"
 
 	"charm.land/fantasy/v2"
+	"charm.land/fantasy/v2/fantasytest"
 	"github.com/charmbracelet/crush/internal/message"
 	"github.com/stretchr/testify/require"
 )
 
-// finishReasonModel streams a short text part and ends the step with
-// the configured finish reason, counting streams so a test can prove
-// an abnormal finish ends the turn instead of being re-requested.
-type finishReasonModel struct {
-	finishStreamModel
-	reason  fantasy.FinishReason
-	streams atomic.Int32
+// finishTurn scripts a text reply ending with reason. fantasytest.Turn.Finish
+// reads the zero reason as "default", so the uncategorized finish is scripted
+// as raw events instead.
+func finishTurn(text string, reason fantasy.FinishReason) fantasytest.Turn {
+	if reason != fantasy.FinishUnknown {
+		return fantasytest.Turn{Parts: []fantasy.Part{fantasy.TextPart(text)}, Finish: reason}
+	}
+	return fantasytest.Turn{Events: []fantasy.Event{
+		{Kind: fantasy.EventStart, Info: &fantasy.ResponseInfo{ID: "fake-1"}},
+		{Kind: fantasy.EventPartStart, Index: 0, Part: &fantasy.Part{Kind: fantasy.PartText}},
+		{Kind: fantasy.EventTextDelta, Index: 0, Delta: text},
+		{Kind: fantasy.EventPartEnd, Index: 0, Part: &fantasy.Part{Kind: fantasy.PartText, Text: text}},
+		{Kind: fantasy.EventFinish, Finish: fantasy.FinishUnknown},
+	}}
 }
 
-func (m *finishReasonModel) Stream(context.Context, *fantasy.Request) iter.Seq2[fantasy.Event, error] {
-	m.streams.Add(1)
-	events := finishEvents(m.text, m.reason)
-	return func(yield func(fantasy.Event, error) bool) {
-		yieldEvents(events, yield)
-	}
+func finishModel(text string, reason fantasy.FinishReason) *fantasytest.Fake {
+	return &fantasytest.Fake{Reply: func(context.Context, int, *fantasy.Request) fantasytest.Turn {
+		return finishTurn(text, reason)
+	}}
 }
 
 // TestSummarizeRecordsTruncatedSummary covers the compaction path:
@@ -35,8 +39,8 @@ func (m *finishReasonModel) Stream(context.Context, *fantasy.Request) iter.Seq2[
 func TestSummarizeRecordsTruncatedSummary(t *testing.T) {
 	t.Parallel()
 	env := testEnv(t)
-	large := &finishReasonModel{finishStreamModel: finishStreamModel{text: "a summary that stops"}, reason: fantasy.FinishLength}
-	small := &finishStreamModel{text: "title"}
+	large := finishModel("a summary that stops", fantasy.FinishLength)
+	small := textModel("title")
 	sa := testSessionAgent(env, large, small, "system").(*sessionAgent)
 
 	sess, err := env.sessions.Create(t.Context(), "session")
@@ -78,8 +82,8 @@ func TestFinishReasonMapping(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			env := testEnv(t)
-			large := &finishReasonModel{finishStreamModel: finishStreamModel{text: "partial"}, reason: tc.reason}
-			small := &finishStreamModel{text: "title"}
+			large := finishModel("partial", tc.reason)
+			small := textModel("title")
 			sa := testSessionAgent(env, large, small, "system")
 
 			sess, err := env.sessions.Create(t.Context(), "session")
@@ -103,7 +107,7 @@ func TestFinishReasonMapping(t *testing.T) {
 			require.Equal(t, tc.want, finish.Reason)
 			require.Equal(t, "partial", asst.Content().Text,
 				"streamed content up to the early stop is kept")
-			require.EqualValues(t, 1, large.streams.Load(),
+			require.Len(t, large.Requests(), 1,
 				"an abnormal finish is not retried")
 			if tc.wantMessage {
 				require.NotEmpty(t, finish.Message,

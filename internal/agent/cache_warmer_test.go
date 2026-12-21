@@ -2,9 +2,7 @@ package agent
 
 import (
 	"context"
-	"iter"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -34,7 +32,7 @@ func cacheWarmTestTool(delay time.Duration, warmer *cacheWarmer) fantasyagent.To
 }
 
 func TestCacheWarmingToolWarmsLongRunningTool(t *testing.T) {
-	model := &fakeCacheWarmModel{}
+	model := textModel("ok")
 	warmer := &cacheWarmer{
 		model:     model,
 		messages:  []fantasy.Message{fantasy.User("hello")},
@@ -46,12 +44,12 @@ func TestCacheWarmingToolWarmsLongRunningTool(t *testing.T) {
 
 	require.NoError(t, err)
 	require.Eventually(t, func() bool {
-		return model.calls.Load() > 0
+		return len(model.Requests()) > 0
 	}, time.Second, time.Millisecond)
 }
 
 func TestCacheWarmingToolSkipsShortRunningTool(t *testing.T) {
-	model := &fakeCacheWarmModel{}
+	model := textModel("ok")
 	warmer := &cacheWarmer{
 		model:     model,
 		messages:  []fantasy.Message{fantasy.User("hello")},
@@ -63,11 +61,11 @@ func TestCacheWarmingToolSkipsShortRunningTool(t *testing.T) {
 
 	require.NoError(t, err)
 	time.Sleep(75 * time.Millisecond)
-	require.Zero(t, model.calls.Load())
+	require.Empty(t, model.Requests())
 }
 
 func TestNewCacheWarmerWarmsEveryProvider(t *testing.T) {
-	model := Model{Model: &fakeCacheWarmModel{}}
+	model := Model{Model: textModel("ok")}
 	messages := []fantasy.Message{fantasy.User("hello")}
 
 	for _, provider := range []string{"anthropic", "bedrock", "bedrock-europe", "vercel", "openai", "gemini", "openrouter"} {
@@ -84,7 +82,7 @@ func thinkingOpts(budget int) ProviderOptions {
 
 func TestNewCacheWarmerThinkingBelowThresholdSkips(t *testing.T) {
 	model := Model{
-		Model:    &fakeCacheWarmModel{},
+		Model:    textModel("ok"),
 		ModelCfg: config.SelectedModel{Provider: "bedrock", Think: true},
 	}
 	messages := []fantasy.Message{fantasy.User("hello")}
@@ -93,9 +91,9 @@ func TestNewCacheWarmerThinkingBelowThresholdSkips(t *testing.T) {
 }
 
 func TestNewCacheWarmerThinkingAboveThresholdWarmsWithSameBudget(t *testing.T) {
-	fake := &fakeCacheWarmModel{}
+	inner := textModel("ok")
 	model := Model{
-		Model:    fake,
+		Model:    inner,
 		ModelCfg: config.SelectedModel{Provider: "anthropic", Think: true},
 	}
 	const budget = 2000
@@ -108,8 +106,9 @@ func TestNewCacheWarmerThinkingAboveThresholdWarmsWithSameBudget(t *testing.T) {
 	require.NotNil(t, warmer)
 	require.True(t, warmer.warm(t.Context()))
 
-	req := fake.lastCall.Load()
-	require.NotNil(t, req)
+	reqs := inner.Requests()
+	require.Len(t, reqs, 1)
+	req := &reqs[0]
 	require.Nil(t, req.Temperature)
 	require.Equal(t, budget+1, req.MaxTokens)
 	require.NotNil(t, req.Reasoning)
@@ -118,9 +117,9 @@ func TestNewCacheWarmerThinkingAboveThresholdWarmsWithSameBudget(t *testing.T) {
 }
 
 func TestNewCacheWarmerAdaptiveUsesMinimalTokens(t *testing.T) {
-	fake := &fakeCacheWarmModel{}
+	inner := textModel("ok")
 	model := Model{
-		Model:    fake,
+		Model:    inner,
 		ModelCfg: config.SelectedModel{Provider: "bedrock-europe"},
 	}
 	opts := ProviderOptions{Reasoning: &fantasy.ReasoningConfig{Effort: fantasy.EffortHigh}}
@@ -129,14 +128,15 @@ func TestNewCacheWarmerAdaptiveUsesMinimalTokens(t *testing.T) {
 	require.NotNil(t, warmer)
 	require.True(t, warmer.warm(t.Context()))
 
-	req := fake.lastCall.Load()
-	require.NotNil(t, req)
+	reqs := inner.Requests()
+	require.Len(t, reqs, 1)
+	req := &reqs[0]
 	require.Equal(t, int(cacheWarmMaxOutputTokens), req.MaxTokens)
 	require.Equal(t, opts.Reasoning, req.Reasoning)
 }
 
 func TestCacheWarmerCapsWarmsPerRun(t *testing.T) {
-	model := &fakeCacheWarmModel{}
+	model := textModel("ok")
 	warmer := &cacheWarmer{
 		model:     model,
 		messages:  []fantasy.Message{fantasy.User("hello")},
@@ -148,11 +148,11 @@ func TestCacheWarmerCapsWarmsPerRun(t *testing.T) {
 	_, err := tool.Run(t.Context(), fantasy.ToolCall{Name: "sleep"})
 
 	require.NoError(t, err)
-	require.Equal(t, int64(2), model.calls.Load())
+	require.Len(t, model.Requests(), 2)
 }
 
 func TestCacheWarmerOmitsTemperature(t *testing.T) {
-	model := &fakeCacheWarmModel{}
+	model := textModel("ok")
 	warmer := &cacheWarmer{
 		model:     model,
 		messages:  []fantasy.Message{fantasy.User("hello")},
@@ -161,14 +161,14 @@ func TestCacheWarmerOmitsTemperature(t *testing.T) {
 
 	warmer.warm(t.Context())
 
-	req := model.lastCall.Load()
-	require.NotNil(t, req)
-	require.Nil(t, req.Temperature)
-	require.Equal(t, int(cacheWarmMaxOutputTokens), req.MaxTokens)
+	reqs := model.Requests()
+	require.Len(t, reqs, 1)
+	require.Nil(t, reqs[0].Temperature)
+	require.Equal(t, int(cacheWarmMaxOutputTokens), reqs[0].MaxTokens)
 }
 
 func TestCacheWarmerSendsSameToolsAsStep(t *testing.T) {
-	model := &fakeCacheWarmModel{}
+	model := textModel("ok")
 	spec := fantasyagent.Tool{Name: "sleep", Run: (&sleepTool{}).run}.Spec()
 	warmer := &cacheWarmer{
 		model:     model,
@@ -179,36 +179,22 @@ func TestCacheWarmerSendsSameToolsAsStep(t *testing.T) {
 
 	warmer.warm(t.Context())
 
-	req := model.lastCall.Load()
-	require.NotNil(t, req)
-	require.Len(t, req.Tools, 1)
-	require.Equal(t, "sleep", req.Tools[0].Name)
+	reqs := model.Requests()
+	require.Len(t, reqs, 1)
+	require.Len(t, reqs[0].Tools, 1)
+	require.Equal(t, "sleep", reqs[0].Tools[0].Name)
 }
 
 func TestCacheWarmerSendsSessionHeaders(t *testing.T) {
-	fake := &fakeCacheWarmModel{}
+	inner := textModel("ok")
 	headers := sessionHeaders("session-1", "")
-	warmer := newCacheWarmer(Model{Model: fake}, "", "", []fantasy.Message{fantasy.User("hello")}, nil, ProviderOptions{}, headers, time.Minute)
+	warmer := newCacheWarmer(Model{Model: inner}, "", "", []fantasy.Message{fantasy.User("hello")}, nil, ProviderOptions{}, headers, time.Minute)
 	require.NotNil(t, warmer)
 	require.True(t, warmer.warm(t.Context()))
 
-	req := fake.lastCall.Load()
-	require.NotNil(t, req)
+	reqs := inner.Requests()
+	require.Len(t, reqs, 1)
 	for k, v := range headers {
-		require.Equal(t, v, req.Header.Get(k), "header %s", k)
-	}
-}
-
-type fakeCacheWarmModel struct {
-	calls    atomic.Int64
-	lastCall atomic.Pointer[fantasy.Request]
-}
-
-func (m *fakeCacheWarmModel) Stream(_ context.Context, req *fantasy.Request) iter.Seq2[fantasy.Event, error] {
-	m.calls.Add(1)
-	m.lastCall.Store(req)
-	events := textEvents("ok")
-	return func(yield func(fantasy.Event, error) bool) {
-		yieldEvents(events, yield)
+		require.Equal(t, v, reqs[0].Header.Get(k), "header %s", k)
 	}
 }

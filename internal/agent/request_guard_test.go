@@ -13,26 +13,10 @@ import (
 
 	"charm.land/fantasy/v2"
 	fantasyagent "charm.land/fantasy/v2/agent"
+	"charm.land/fantasy/v2/fantasytest"
 	"github.com/charmbracelet/crush/internal/message"
 	"github.com/stretchr/testify/require"
 )
-
-// fakeLanguageModel is a fantasy.Model stub that records the context its
-// Stream was called with and can be configured with a custom event stream.
-type fakeLanguageModel struct {
-	streamCtx context.Context
-	stream    func(yield func(fantasy.Event, error) bool)
-}
-
-func (f *fakeLanguageModel) Stream(ctx context.Context, _ *fantasy.Request) iter.Seq2[fantasy.Event, error] {
-	f.streamCtx = ctx
-	return func(yield func(fantasy.Event, error) bool) {
-		if f.stream == nil {
-			return
-		}
-		f.stream(yield)
-	}
-}
 
 // drain consumes a model stream and returns the event kinds and last error.
 func drain(t *testing.T, ctx context.Context, model fantasy.Model) ([]fantasy.EventKind, error) {
@@ -55,10 +39,14 @@ func TestNewRequestGuardModel_Disabled(t *testing.T) {
 
 	require.Nil(t, newRequestGuardModel(nil, time.Second))
 	for _, timeout := range []time.Duration{0, -time.Second} {
-		inner := &fakeLanguageModel{}
+		var streamCtx context.Context
+		inner := &fantasytest.Fake{Reply: func(ctx context.Context, _ int, _ *fantasy.Request) fantasytest.Turn {
+			streamCtx = ctx
+			return fantasytest.Turn{}
+		}}
 		_, err := drain(t, t.Context(), newRequestGuardModel(inner, timeout))
 		require.NoError(t, err)
-		_, ok := inner.streamCtx.Deadline()
+		_, ok := streamCtx.Deadline()
 		require.False(t, ok, "a disabled timeout must not impose a deadline")
 	}
 }
@@ -75,30 +63,34 @@ func TestNewRequestGuardModel_FirstPartBudget(t *testing.T) {
 
 	// A tight idle window still grants the full first-part floor: prefill
 	// before the first token must not be mistaken for a stalled provider.
-	short := newRequestGuardModel(&fakeLanguageModel{}, time.Second).(requestGuardModel)
+	short := newRequestGuardModel(&fantasytest.Fake{}, time.Second).(requestGuardModel)
 	require.Equal(t, time.Second, short.timeout)
 	require.Equal(t, defaultFirstPartTimeout, short.firstPart)
 
 	// A budget larger than the floor is used as configured.
-	long := newRequestGuardModel(&fakeLanguageModel{}, 10*time.Minute).(requestGuardModel)
+	long := newRequestGuardModel(&fantasytest.Fake{}, 10*time.Minute).(requestGuardModel)
 	require.Equal(t, 10*time.Minute, long.firstPart)
 }
 
 func TestRequestGuardModel_StreamDeadlineOutlivesCall(t *testing.T) {
 	t.Parallel()
 
-	inner := &fakeLanguageModel{}
+	var streamCtx context.Context
+	inner := &fantasytest.Fake{Reply: func(ctx context.Context, _ int, _ *fantasy.Request) fantasytest.Turn {
+		streamCtx = ctx
+		return fantasytest.Turn{}
+	}}
 	m := newRequestGuardModel(inner, 5*time.Minute)
 
 	for range m.Stream(t.Context(), &fantasy.Request{}) {
 	}
-	require.ErrorIs(t, inner.streamCtx.Err(), context.Canceled, "the stream context should be released after the stream ends")
+	require.ErrorIs(t, streamCtx.Err(), context.Canceled, "the stream context should be released after the stream ends")
 }
 
 func TestRequestGuardModel_StreamAbortsWhenIdle(t *testing.T) {
 	t.Parallel()
 
-	inner := &fakeLanguageModel{}
+	inner := &fakeModel{}
 	// A stream that outlives the idle window: it waits for the context to
 	// be done and reports what it observed.
 	streamObserved := make(chan error, 1)
@@ -128,7 +120,7 @@ func TestRequestGuardModel_StreamAbortsWhenIdle(t *testing.T) {
 func TestRequestGuardModel_ActiveStreamSurvives(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
-		inner := &fakeLanguageModel{}
+		inner := &fakeModel{}
 		// A stream that keeps sending data: total runtime exceeds the timeout,
 		// but every gap is shorter than the idle window, so it must finish.
 		inner.stream = func(yield func(fantasy.Event, error) bool) {
@@ -154,7 +146,7 @@ func TestRequestGuardModel_ActiveStreamSurvives(t *testing.T) {
 // blockingModel blocks until the context is done and then returns the
 // context error, the way a hung provider request would.
 type blockingModel struct {
-	fakeLanguageModel
+	fakeModel
 }
 
 func (b *blockingModel) Stream(ctx context.Context, _ *fantasy.Request) iter.Seq2[fantasy.Event, error] {
@@ -208,7 +200,7 @@ func TestWrapTimedOutBreaksCycle(t *testing.T) {
 func TestRequestGuardModel_StreamReportsFirstPartTimeout(t *testing.T) {
 	t.Parallel()
 
-	inner := &fakeLanguageModel{}
+	inner := &fakeModel{}
 	// A provider stream that fails with the context error once the deadline
 	// fires, mirroring how SDKs surface mid-stream aborts.
 	inner.stream = func(yield func(fantasy.Event, error) bool) {
@@ -273,7 +265,7 @@ func TestRequestTimeoutErrorMessages(t *testing.T) {
 // timeoutOnlyModel streams a single error event shaped exactly like the one
 // requestGuardModel produces when its deadline fires.
 type timeoutOnlyModel struct {
-	fakeLanguageModel
+	fakeModel
 	attempts atomic.Int32
 }
 
@@ -297,7 +289,7 @@ func TestRequestTimeoutRunFinishMessage(t *testing.T) {
 func testRequestTimeoutRunFinishMessage(t *testing.T) {
 	env := testEnv(t)
 	model := &timeoutOnlyModel{}
-	agent, err := coderAgent(env, model, fastModel{}, "fake", "fake-model", nil)
+	agent, err := coderAgent(env, model, textModel("title"), "fake", "fake-model", nil)
 	require.NoError(t, err)
 
 	session, err := env.sessions.Create(t.Context(), "timeout session")
@@ -333,7 +325,7 @@ func testRequestTimeoutRunFinishMessage(t *testing.T) {
 func TestRequestGuardModel_FirstPartWindowOutlivesIdle(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
-		inner := &fakeLanguageModel{}
+		inner := &fakeModel{}
 		// Silence longer than the inter-part window but within the budget
 		// granted to the first part: a model still prefilling a large context,
 		// or thinking before its first token, is not a hung provider.
@@ -358,7 +350,7 @@ func TestRequestGuardModel_FirstPartWindowOutlivesIdle(t *testing.T) {
 func TestRequestGuardModel_AbortsOnInterPartGap(t *testing.T) {
 	t.Parallel()
 
-	inner := &fakeLanguageModel{}
+	inner := &fakeModel{}
 	// One part, then silence for the rest of the stream: the abort must be
 	// charged to the inter-part window, not to the first-part budget.
 	inner.stream = func(yield func(fantasy.Event, error) bool) {
@@ -386,7 +378,7 @@ func TestRequestGuardModel_AbortsOnInterPartGap(t *testing.T) {
 func TestRequestGuardModel_SlowConsumerDoesNotAbort(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
-		inner := &fakeLanguageModel{}
+		inner := &fakeModel{}
 		// A provider that has everything ready to hand over. A consumer that
 		// takes longer per part than the idle window used to read as provider
 		// silence and killed healthy streams.
@@ -433,26 +425,17 @@ func (t *slowTool) run(ctx context.Context, _ fantasy.ToolCall) (fantasyagent.Re
 	}
 }
 
-// oneToolCallModel streams a single tool call on the first agent step and
-// ends the turn afterwards. Side calls (title generation) carry no tools and
-// must not consume the scripted tool call.
-type oneToolCallModel struct {
-	fakeLanguageModel
-	toolSent bool
-}
-
-func (m *oneToolCallModel) Stream(_ context.Context, req *fantasy.Request) iter.Seq2[fantasy.Event, error] {
-	first := len(req.Tools) > 0 && !m.toolSent
-	if first {
-		m.toolSent = true
-	}
-	events := textEvents("done")
-	if first {
-		events = toolCallEvents("call-1", "sleeper", "{}")
-	}
-	return func(yield func(fantasy.Event, error) bool) {
-		yieldEvents(events, yield)
-	}
+// newOneToolCallModel streams a single tool call on the first step that
+// offers tools and ends the turn afterwards. Side calls (title generation)
+// carry no tools and must not consume the scripted tool call.
+func newOneToolCallModel() *fantasytest.Fake {
+	var sent atomic.Bool
+	return &fantasytest.Fake{Reply: func(_ context.Context, _ int, req *fantasy.Request) fantasytest.Turn {
+		if len(req.Tools) > 0 && sent.CompareAndSwap(false, true) {
+			return toolCallTurn("sleeper", "{}")
+		}
+		return textTurn("done")
+	}}
 }
 
 // TestRequestGuardModel_DoesNotBoundToolCalls pins the invariant that
@@ -466,7 +449,7 @@ func TestRequestGuardModel_DoesNotBoundToolCalls(t *testing.T) {
 
 	env := testEnv(t)
 
-	inner := &oneToolCallModel{}
+	inner := newOneToolCallModel()
 	slow := &slowTool{delay: 500 * time.Millisecond}
 	agent := testSessionAgent(env, newRequestGuardModel(inner, 100*time.Millisecond), inner, "",
 		fantasyagent.Tool{Name: "sleeper", Run: slow.run})
@@ -511,7 +494,7 @@ func TestRequestTimeoutSurvivesKeepaliveOnlyStretch(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		const idle = time.Minute
-		inner := &fakeLanguageModel{stream: func(yield func(fantasy.Event, error) bool) {
+		inner := &fakeModel{stream: func(yield func(fantasy.Event, error) bool) {
 			for range 4 {
 				time.Sleep(idle * 3 / 4)
 				if !yield(fantasy.Event{Kind: fantasy.EventKeepalive}, nil) {
@@ -533,7 +516,7 @@ func TestRequestTimeoutStillFiresOnRealSilence(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		const idle = time.Minute
-		inner := &fakeLanguageModel{stream: func(yield func(fantasy.Event, error) bool) {
+		inner := &fakeModel{stream: func(yield func(fantasy.Event, error) bool) {
 			time.Sleep(idle * 4)
 			yield(fantasy.Event{Kind: fantasy.EventTextDelta, Delta: "too late"}, nil)
 		}}
@@ -552,7 +535,7 @@ func TestRequestTimeoutFiresOnKeepaliveOnlyStream(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		const idle = time.Minute
-		inner := &fakeLanguageModel{stream: func(yield func(fantasy.Event, error) bool) {
+		inner := &fakeModel{stream: func(yield func(fantasy.Event, error) bool) {
 			for {
 				time.Sleep(idle / 2)
 				if !yield(fantasy.Event{Kind: fantasy.EventKeepalive}, nil) {
@@ -575,7 +558,7 @@ func TestRequestTimeoutStallBudgetResetsOnContent(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		const idle = time.Minute
-		inner := &fakeLanguageModel{stream: func(yield func(fantasy.Event, error) bool) {
+		inner := &fakeModel{stream: func(yield func(fantasy.Event, error) bool) {
 			for range keepaliveGraceFactor * 2 {
 				time.Sleep(idle / 2)
 				if !yield(fantasy.Event{Kind: fantasy.EventTextDelta, Delta: "."}, nil) {
@@ -602,7 +585,7 @@ func TestStreamStopsDrainingBufferedPartsOnCancel(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			delivered := 0
-			inner := &fakeLanguageModel{stream: func(yield func(fantasy.Event, error) bool) {
+			inner := &fakeModel{stream: func(yield func(fantasy.Event, error) bool) {
 				for range 5000 {
 					if delivered++; delivered == 10 {
 						cancel()
@@ -628,7 +611,7 @@ func TestStreamReportsQuietStopOnCancel(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	inner := &fakeLanguageModel{stream: func(yield func(fantasy.Event, error) bool) {
+	inner := &fakeModel{stream: func(yield func(fantasy.Event, error) bool) {
 		yield(fantasy.Event{Kind: fantasy.EventPartStart, Index: 0, Part: &fantasy.Part{Kind: fantasy.PartToolCall}}, nil)
 		cancel()
 	}}
@@ -659,7 +642,7 @@ func TestCancelledTurnRecordsToolAsInterrupted(t *testing.T) {
 	}
 
 	env := testEnv(t)
-	inner := &oneToolCallModel{}
+	inner := newOneToolCallModel()
 	tool := &cancelAwareTool{slowTool: slowTool{}, started: make(chan struct{})}
 	agent := testSessionAgent(env, newRequestGuardModel(inner, 0), inner, "",
 		fantasyagent.Tool{Name: "sleeper", Run: tool.run})

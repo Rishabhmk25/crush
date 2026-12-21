@@ -58,7 +58,7 @@ func setupAgent(t *testing.T, pair modelPair, turns []fantasytest.Turn, client *
 	// Titles run on the small model in the background. A scripted model
 	// there would race the turn for the Fake's turns, so the title model
 	// is a separate in-process fake.
-	small := fastModel{}
+	small := textModel("title")
 	env := testEnv(t)
 
 	createSimpleGoProject(t, env.workingDir)

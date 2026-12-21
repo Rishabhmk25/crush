@@ -2,13 +2,13 @@ package agent
 
 import (
 	"context"
-	"iter"
 	"net/http"
 	"testing"
 
 	"charm.land/catwalk/v3/pkg/catwalk"
 	"charm.land/fantasy/v2"
 	hyperv2 "charm.land/fantasy/v2/adapters/hyper"
+	"charm.land/fantasy/v2/fantasytest"
 	"github.com/charmbracelet/crush/internal/agent/hyper"
 	"github.com/charmbracelet/crush/internal/agent/tools/mcp"
 	"github.com/charmbracelet/crush/internal/config"
@@ -148,7 +148,7 @@ func newPrismCostTestAgent(env fakeEnv, languageModel fantasy.Model) *sessionAge
 func TestModelForStepCost(t *testing.T) {
 	t.Parallel()
 
-	languageModel := &fakePrismModel{}
+	languageModel := &fantasytest.Fake{}
 	model, store := prismCostTestModel(languageModel)
 	model.FlatRate = true
 	agent := &sessionAgent{cfg: store}
@@ -237,7 +237,7 @@ func TestSummarizeCapturesPrismModel(t *testing.T) {
 	header.Set(hyperv2.HeaderEffortName, "High")
 	header.Set(hyperv2.HeaderCreditSavings, "1.5")
 
-	model := &fakePrismModel{info: prismInfo(header)}
+	model := prismFake(prismInfo(header))
 
 	env := testEnv(t)
 	agent := newPrismCostTestAgent(env, model)
@@ -278,7 +278,7 @@ func TestRunUsesPrismRoutedModelCost(t *testing.T) {
 	header.Set(hyperv2.HeaderModelID, "prism-42")
 	header.Set(hyperv2.HeaderModelName, "GPT-5.2 Codex Max")
 
-	model := &fakePrismModel{info: prismInfo(header)}
+	model := prismFake(prismInfo(header))
 	env := testEnv(t)
 	agent := newPrismCostTestAgent(env, model)
 	sess, err := env.sessions.Create(t.Context(), "test")
@@ -303,7 +303,7 @@ func TestGenerateTitleUsesPrismRoutedModelCost(t *testing.T) {
 	header.Set(hyperv2.HeaderModelID, "prism-42")
 	header.Set(hyperv2.HeaderModelName, "GPT-5.2 Codex Max")
 
-	model := &fakePrismModel{info: prismInfo(header)}
+	model := prismFake(prismInfo(header))
 	env := testEnv(t)
 	agent := newPrismCostTestAgent(env, model)
 	sess, err := env.sessions.Create(t.Context(), "test")
@@ -316,26 +316,17 @@ func TestGenerateTitleUsesPrismRoutedModelCost(t *testing.T) {
 	require.InDelta(t, prismCostTestExpectedCost, updated.Cost, 1e-12)
 }
 
-// fakePrismModel streams a short text reply whose response info carries the
-// Prism routing headers, with a fixed usage report.
-type fakePrismModel struct {
-	info fantasy.ResponseInfo
-}
-
-func (f *fakePrismModel) Stream(context.Context, *fantasy.Request) iter.Seq2[fantasy.Event, error] {
-	info := f.info
-	usage := fantasy.Usage{InputTokens: 100, OutputTokens: 10}
-	events := []fantasy.Event{
-		{Kind: fantasy.EventStart, Info: &info},
-		{Kind: fantasy.EventPartStart, Index: 0, Part: &fantasy.Part{Kind: fantasy.PartText}},
-		{Kind: fantasy.EventTextDelta, Index: 0, Delta: "A summary."},
-		{Kind: fantasy.EventPartEnd, Index: 0, Part: &fantasy.Part{Kind: fantasy.PartText, Text: "A summary."}},
-		{Kind: fantasy.EventUsage, Usage: &usage},
-		{Kind: fantasy.EventFinish, Finish: fantasy.FinishStop, Info: &info},
-	}
-	return func(yield func(fantasy.Event, error) bool) {
-		yieldEvents(events, yield)
-	}
+// prismFake streams a short text reply whose response info carries the Prism
+// routing headers, with a fixed usage report.
+func prismFake(info fantasy.ResponseInfo) *fantasytest.Fake {
+	return &fantasytest.Fake{Reply: func(context.Context, int, *fantasy.Request) fantasytest.Turn {
+		return fantasytest.Turn{
+			Parts:      []fantasy.Part{fantasy.TextPart("A summary.")},
+			Info:       &info,
+			Usage:      fantasy.Usage{InputTokens: 100, OutputTokens: 10},
+			FinishInfo: &info,
+		}
+	}}
 }
 
 func TestPrismSavings(t *testing.T) {

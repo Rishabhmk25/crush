@@ -1,9 +1,7 @@
 package agent
 
 import (
-	"context"
 	"encoding/json"
-	"iter"
 	"testing"
 	"time"
 
@@ -13,6 +11,7 @@ import (
 	"charm.land/fantasy/v2/api/generatecontent"
 	"charm.land/fantasy/v2/api/messages"
 	"charm.land/fantasy/v2/api/responses"
+	"charm.land/fantasy/v2/fantasytest"
 	"github.com/charmbracelet/crush/internal/agent/tools/mcp"
 	"github.com/charmbracelet/crush/internal/config"
 	"github.com/charmbracelet/crush/internal/csync"
@@ -57,33 +56,22 @@ func requestAsProviderOptions(req *fantasy.Request) ProviderOptions {
 	return ProviderOptions{Options: req.Options, Reasoning: req.Reasoning, Extra: req.Extra}
 }
 
-// optCaptureModel records the requests it serves.
-type optCaptureModel struct {
-	fastModel
-	calls chan *fantasy.Request
-}
-
-func (m *optCaptureModel) Stream(ctx context.Context, req *fantasy.Request) iter.Seq2[fantasy.Event, error] {
-	m.calls <- req
-	return m.fastModel.Stream(ctx, req)
-}
-
 // titleAgent builds an agent over env whose small (title) model records its
 // calls, with the given configured providers.
-func titleAgent(t *testing.T, env fakeEnv, providers *csync.Map[string, config.ProviderConfig]) (*sessionAgent, *optCaptureModel) {
+func titleAgent(t *testing.T, env fakeEnv, providers *csync.Map[string, config.ProviderConfig]) (*sessionAgent, *fantasytest.Fake) {
 	t.Helper()
 	return titleAgentFor(t, env, providers, catwalk.Model{ID: "qwen3-32b"}, qwenTitleModelCfg)
 }
 
 // titleAgentFor is titleAgent with the small model's catwalk and selected
 // model config given.
-func titleAgentFor(t *testing.T, env fakeEnv, providers *csync.Map[string, config.ProviderConfig], catwalkCfg catwalk.Model, modelCfg config.SelectedModel) (*sessionAgent, *optCaptureModel) {
+func titleAgentFor(t *testing.T, env fakeEnv, providers *csync.Map[string, config.ProviderConfig], catwalkCfg catwalk.Model, modelCfg config.SelectedModel) (*sessionAgent, *fantasytest.Fake) {
 	t.Helper()
-	small := &optCaptureModel{calls: make(chan *fantasy.Request, 4)}
+	small := textModel("title")
 	sa := NewSessionAgent(SessionAgentOptions{
 		MCP: mcp.NewManager(nil),
 		Models: fixedModels(
-			Model{Model: fastModel{}, CatwalkCfg: catwalk.Model{ID: "large"}},
+			Model{Model: textModel("title"), CatwalkCfg: catwalk.Model{ID: "large"}},
 			Model{Model: small, CatwalkCfg: catwalkCfg, ModelCfg: modelCfg},
 		),
 		Cfg:      config.NewTestStore(&config.Config{Options: &config.Options{}, Providers: providers}),
@@ -95,14 +83,15 @@ func titleAgentFor(t *testing.T, env fakeEnv, providers *csync.Map[string, confi
 
 // generateTitle runs one title generation to completion and returns the
 // request the small model served.
-func generateTitle(t *testing.T, sa *sessionAgent, env fakeEnv, small *optCaptureModel) *fantasy.Request {
+func generateTitle(t *testing.T, sa *sessionAgent, env fakeEnv, small *fantasytest.Fake) *fantasy.Request {
 	t.Helper()
 	sess, err := env.sessions.Create(t.Context(), "Untitled")
 	require.NoError(t, err)
 	sa.GenerateTitle(t.Context(), sess.ID, "add a login page")
-	req := <-small.calls
 	require.True(t, sa.titles.wait(5*time.Second), "the title finishes")
-	return req
+	reqs := small.Requests()
+	require.Len(t, reqs, 1)
+	return &reqs[0]
 }
 
 func TestTitleProviderOptions(t *testing.T) {

@@ -4,74 +4,33 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"iter"
-	"sync"
 	"testing"
 
 	"charm.land/fantasy/v2"
 	fantasyagent "charm.land/fantasy/v2/agent"
+	"charm.land/fantasy/v2/fantasytest"
 	"github.com/charmbracelet/crush/internal/message"
 	"github.com/stretchr/testify/require"
 )
-
-type foldedPromptProbeModel struct {
-	mu            sync.Mutex
-	calls         []*fantasy.Request
-	secondEntered chan struct{}
-	releaseSecond chan struct{}
-}
-
-func (m *foldedPromptProbeModel) Provider() string { return "fake" }
-func (m *foldedPromptProbeModel) Model() string    { return "folded-prompt-probe" }
-
-func (m *foldedPromptProbeModel) Stream(_ context.Context, req *fantasy.Request) iter.Seq2[fantasy.Event, error] {
-	m.mu.Lock()
-	callNumber := len(m.calls)
-	stored := *req
-	stored.Messages = cloneFantasyMessages(req.Messages)
-	m.calls = append(m.calls, &stored)
-	m.mu.Unlock()
-
-	if callNumber == 1 {
-		close(m.secondEntered)
-		<-m.releaseSecond
-	}
-
-	events := textEvents("Finished.")
-	if callNumber < 3 {
-		events = toolCallEvents(
-			fmt.Sprintf("folded-call-%d", callNumber),
-			"echo",
-			fmt.Sprintf(`{"message":"folded step %d"}`, callNumber),
-		)
-	}
-	return func(yield func(fantasy.Event, error) bool) {
-		yieldEvents(events, yield)
-	}
-}
-
-func (m *foldedPromptProbeModel) recordedCalls() []*fantasy.Request {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	calls := make([]*fantasy.Request, len(m.calls))
-	for i, call := range m.calls {
-		copied := *call
-		copied.Messages = cloneFantasyMessages(call.Messages)
-		calls[i] = &copied
-	}
-	return calls
-}
 
 func TestRun_PreservesFoldedQueuedPromptAcrossAutonomousSteps(t *testing.T) {
 	t.Parallel()
 
 	env := testEnv(t)
-	model := &foldedPromptProbeModel{
-		secondEntered: make(chan struct{}),
-		releaseSecond: make(chan struct{}),
+	secondEntered := make(chan struct{})
+	releaseSecond := make(chan struct{})
+	model := &fantasytest.Fake{}
+	model.Reply = func(_ context.Context, n int, _ *fantasy.Request) fantasytest.Turn {
+		if n == 1 {
+			close(secondEntered)
+			<-releaseSecond
+		}
+		if n < 3 {
+			return toolCallTurn("echo", fmt.Sprintf(`{"message":"folded step %d"}`, n))
+		}
+		return textTurn("Finished.")
 	}
-	small := &finishStreamModel{text: "title"}
+	small := textModel("title")
 	echo := fantasyagent.NewTool("echo", "Echo a message.", func(_ context.Context, in struct {
 		Message string `json:"message"`
 	},
@@ -93,7 +52,7 @@ func TestRun_PreservesFoldedQueuedPromptAcrossAutonomousSteps(t *testing.T) {
 	}()
 
 	select {
-	case <-model.secondEntered:
+	case <-secondEntered:
 	case <-t.Context().Done():
 		t.Fatal("second autonomous step did not start")
 	}
@@ -104,14 +63,14 @@ func TestRun_PreservesFoldedQueuedPromptAcrossAutonomousSteps(t *testing.T) {
 		Prompt:    queuedPrompt,
 	})
 	require.NoError(t, err)
-	close(model.releaseSecond)
+	close(releaseSecond)
 	require.NoError(t, <-firstDone)
 
-	calls := model.recordedCalls()
-	require.Len(t, calls, 4)
+	reqs := model.Requests()
+	require.Len(t, reqs, 4)
 
-	foldedWirePrompt := wireMessages(t, calls[2])
-	nextWirePrompt := wireMessages(t, calls[3])
+	foldedWirePrompt := wireMessages(t, &reqs[2])
+	nextWirePrompt := wireMessages(t, &reqs[3])
 	require.Greater(t, len(nextWirePrompt), len(foldedWirePrompt))
 	require.Equal(t, foldedWirePrompt, nextWirePrompt[:len(foldedWirePrompt)])
 
@@ -127,11 +86,20 @@ func TestRun_FramesFoldedReport(t *testing.T) {
 	t.Parallel()
 
 	env := testEnv(t)
-	model := &foldedPromptProbeModel{
-		secondEntered: make(chan struct{}),
-		releaseSecond: make(chan struct{}),
+	secondEntered := make(chan struct{})
+	releaseSecond := make(chan struct{})
+	model := &fantasytest.Fake{}
+	model.Reply = func(_ context.Context, n int, _ *fantasy.Request) fantasytest.Turn {
+		if n == 1 {
+			close(secondEntered)
+			<-releaseSecond
+		}
+		if n < 3 {
+			return toolCallTurn("echo", fmt.Sprintf(`{"message":"folded step %d"}`, n))
+		}
+		return textTurn("Finished.")
 	}
-	small := &finishStreamModel{text: "title"}
+	small := textModel("title")
 	echo := fantasyagent.NewTool("echo", "Echo a message.", func(_ context.Context, in struct {
 		Message string `json:"message"`
 	},
@@ -153,7 +121,7 @@ func TestRun_FramesFoldedReport(t *testing.T) {
 	}()
 
 	select {
-	case <-model.secondEntered:
+	case <-secondEntered:
 	case <-t.Context().Done():
 		t.Fatal("second autonomous step did not start")
 	}
@@ -165,15 +133,15 @@ func TestRun_FramesFoldedReport(t *testing.T) {
 		Report:    &report,
 	})
 	require.NoError(t, err)
-	close(model.releaseSecond)
+	close(releaseSecond)
 	require.NoError(t, <-firstDone)
 
-	calls := model.recordedCalls()
-	require.Len(t, calls, 4)
+	reqs := model.Requests()
+	require.Len(t, reqs, 4)
 
 	folded := report
 	folded.MidTurn = true
-	last := calls[2].Messages[len(calls[2].Messages)-1]
+	last := reqs[2].Messages[len(reqs[2].Messages)-1]
 	require.Equal(t, fantasy.RoleUser, last.Role)
 	require.Len(t, last.Parts, 1)
 	text := last.Parts[0]
