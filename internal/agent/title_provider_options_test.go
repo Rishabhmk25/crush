@@ -53,7 +53,12 @@ func chatTemplateKwargs(t *testing.T, opts ProviderOptions) map[string]any {
 }
 
 func requestAsProviderOptions(req *fantasy.Request) ProviderOptions {
-	return ProviderOptions{Options: req.Options, Reasoning: req.Reasoning, Extra: req.Extra}
+	opts := ProviderOptions{Options: req.Options, Reasoning: req.Reasoning, ParallelToolCalls: req.ParallelToolCalls}
+	// apply sets the same extra body fields on every API's options.
+	if o, ok := fantasy.OptionFor[*chatcompletions.Options](req); ok {
+		opts.Extra = o.Extra
+	}
+	return opts
 }
 
 // titleAgent builds an agent over env whose small (title) model records its
@@ -136,7 +141,7 @@ func TestGenerateTitle_NoProviderOptions(t *testing.T) {
 		env := testEnv(t)
 		sa, small := titleAgent(t, env, csync.NewMap[string, config.ProviderConfig]())
 		req := generateTitle(t, sa, env, small)
-		require.Empty(t, req.Extra)
+		require.Empty(t, requestAsProviderOptions(req).Extra)
 		require.Nil(t, req.Reasoning)
 	})
 
@@ -148,7 +153,7 @@ func TestGenerateTitle_NoProviderOptions(t *testing.T) {
 		sa, small := titleAgent(t, env, providers)
 		sa.cfg = nil
 		req := generateTitle(t, sa, env, small)
-		require.Empty(t, req.Extra)
+		require.Empty(t, requestAsProviderOptions(req).Extra)
 		require.Nil(t, req.Reasoning)
 	})
 }

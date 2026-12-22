@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"encoding/json/jsontext"
 	"log/slog"
+	"maps"
 	"regexp"
 	"slices"
 	"strings"
@@ -26,9 +27,10 @@ import (
 // typed v2 request options, the reasoning configuration, and extra top-level
 // body fields.
 type ProviderOptions struct {
-	Options   []fantasy.Option
-	Reasoning *fantasy.ReasoningConfig
-	Extra     map[string]jsontext.Value
+	Options           []fantasy.Option
+	Reasoning         *fantasy.ReasoningConfig
+	ParallelToolCalls *bool
+	Extra             map[string]jsontext.Value
 }
 
 // apply writes o onto req. It never mutates o.
@@ -41,14 +43,45 @@ func (o ProviderOptions) apply(req *fantasy.Request) {
 	}
 	if o.Reasoning != nil {
 		rc := *o.Reasoning
+		// fantasy rejects a budget for thinking that is turned off.
+		if rc.Effort == fantasy.EffortNone {
+			rc.Budget = 0
+		}
 		req.Reasoning = &rc
 	}
-	for k, v := range o.Extra {
-		if req.Extra == nil {
-			req.Extra = make(map[string]jsontext.Value, len(o.Extra))
-		}
-		req.Extra[k] = v
+	if o.ParallelToolCalls != nil {
+		parallel := *o.ParallelToolCalls
+		req.ParallelToolCalls = &parallel
 	}
+	if len(o.Extra) == 0 {
+		return
+	}
+	// Extra body fields live on each API's own options, and an encoder reads
+	// only its own type. Set them for every API Crush builds clients for: the
+	// serving client is not always the one the options were built for (Hyper,
+	// Codex and Claude on Vertex pick theirs by wire type, login or model).
+	addExtra(req, o.Extra, func(v *chatcompletions.Options) *map[string]jsontext.Value { return &v.Extra })
+	addExtra(req, o.Extra, func(v *responses.Options) *map[string]jsontext.Value { return &v.Extra })
+	addExtra(req, o.Extra, func(v *messages.Options) *map[string]jsontext.Value { return &v.Extra })
+	addExtra(req, o.Extra, func(v *generatecontent.Options) *map[string]jsontext.Value { return &v.Extra })
+}
+
+// addExtra sets extra on a copy of req's options of type *T, adding them if
+// req has none. field selects the options' extra body map.
+func addExtra[T any, P interface {
+	*T
+	fantasy.Option
+}](req *fantasy.Request, extra map[string]jsontext.Value, field func(P) *map[string]jsontext.Value) {
+	next := P(new(T))
+	if current, ok := fantasy.OptionFor[P](req); ok {
+		*next = *current
+	}
+	dst := field(next)
+	merged := make(map[string]jsontext.Value, len(*dst)+len(extra))
+	maps.Copy(merged, *dst)
+	maps.Copy(merged, extra)
+	*dst = merged
+	req.SetOption(next)
 }
 
 // setExtra stores value as a JSON body field on o.
@@ -154,10 +187,17 @@ func mergeMaps(dst, src map[string]any) {
 
 // parseEffort maps a configured effort name onto fantasy's scale.
 func parseEffort(name string) (fantasy.Effort, bool) {
-	if strings.EqualFold(strings.TrimSpace(name), "on") {
-		return fantasy.EffortDefault, true
+	name = strings.ToLower(strings.TrimSpace(name))
+	if name == "on" {
+		return fantasy.EffortAuto, true
 	}
-	return modelcatalog.ParseEffort(strings.ToLower(strings.TrimSpace(name)))
+	// UnmarshalText reads "" as EffortAuto, but here it means no level was
+	// configured.
+	var e fantasy.Effort
+	if name == "" || e.UnmarshalText([]byte(name)) != nil {
+		return fantasy.EffortAuto, false
+	}
+	return e, true
 }
 
 // asInt reads a JSON number from a provider_options map, which may hold
@@ -209,7 +249,7 @@ func requestReasoning(model Model, providerCfg config.ProviderConfig, merged map
 				// Manual extended thinking, as the Anthropic provider defaults
 				// to when Think is on without a level.
 				if api := servingProvider(providerCfg, model.CatwalkCfg); api == apiAnthropic || api == apiBedrock {
-					rc.Effort = fantasy.EffortDefault
+					rc.Effort = fantasy.EffortAuto
 					rc.Budget = 2000
 				}
 			}
@@ -280,13 +320,13 @@ func (o *ProviderOptions) configureMessages(merged map[string]any) {
 	opts.ThinkingDisplay, _ = merged["thinking_display"].(string)
 	if v, ok := merged["disable_parallel_tool_use"].(bool); ok {
 		parallel := !v
-		opts.ParallelToolCalls = &parallel
+		o.ParallelToolCalls = &parallel
 	}
 	opts.User, _ = merged["user"].(string)
 	if betas, ok := merged["betas"]; ok {
 		_ = decodeInto(betas, &opts.Betas)
 	}
-	if o.Reasoning != nil && o.Reasoning.Effort != fantasy.EffortDefault && o.Reasoning.Budget == 0 {
+	if o.Reasoning != nil && o.Reasoning.Effort != fantasy.EffortAuto && o.Reasoning.Budget == 0 {
 		// Effort levels use adaptive thinking; a manual budget uses the
 		// classic thinking parameter.
 		opts.AdaptiveThinking = true
@@ -495,7 +535,7 @@ func alibabaThinking(m Model, _ fantasy.Effort, hasEffort bool, b map[string]any
 }
 
 // passThroughExtras copies merged fields not named in known into
-// Request.Extra, so provider-specific settings survive the move to v2 typed
+// o.Extra, so provider-specific settings survive the move to v2 typed
 // options.
 func (o *ProviderOptions) passThroughExtras(merged map[string]any, known ...string) {
 	for k, v := range merged {

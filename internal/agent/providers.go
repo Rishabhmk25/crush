@@ -185,11 +185,11 @@ func (c *coordinator) buildOpenaiCompatModel(baseURL, apiKey string, headers map
 
 func (c *coordinator) buildAzureModel(baseURL, apiKey string, headers map[string]string, modelID string) (fantasy.Model, error) {
 	if isAzureResponsesModel(modelID) {
-		client := azure.NewResponses(baseURL, apiKey)
+		client := azure.NewResponses(baseURL, azure.APIKey(apiKey))
 		c.configureClient(&client.Transport, headers)
 		return client, nil
 	}
-	client := azure.New(baseURL, apiKey)
+	client := azure.NewChatCompletions(baseURL, azure.APIKey(apiKey))
 	c.configureClient(&client.Transport, headers)
 	return client, nil
 }

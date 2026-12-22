@@ -139,7 +139,7 @@ func TestFallbackStepUsageCountsProviderPartsAsOutput(t *testing.T) {
 			Message: fantasy.Message{Role: fantasy.RoleAssistant, Parts: []fantasy.Part{
 				{
 					Kind: fantasy.PartProvider,
-					Provider: &fantasy.Provider{
+					Provider: &fantasy.ProviderBlock{
 						Producer: "fake",
 						Type:     "web_search_call",
 						Data:     []byte(`{"type":"web_search_call","result":"provider-executed result"}`),
