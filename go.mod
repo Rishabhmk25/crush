@@ -8,7 +8,7 @@ require (
 	charm.land/catwalk/v3 v3.14.0
 	charm.land/cvt v1.0.0
 	charm.land/fang/v2 v2.0.1
-	charm.land/fantasy/v2 v2.0.0-20261222061849-54b16b4f692d
+	charm.land/fantasy/v2 v2.0.0-20261222173928-5eef85921ad2
 	charm.land/glamour/v2 v2.0.1
 	charm.land/lipgloss/v2 v2.0.6
 	charm.land/log/v2 v2.0.1
